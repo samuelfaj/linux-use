@@ -264,7 +264,7 @@ class MCPTests(unittest.TestCase):
         response["answers"]["next"]["probabilities"] = {"e0": 0.70, "WAIT": 0.30, "BLOCKED": 0.0, "DONE": 0.0}
         response["answers"]["consequential"]["noul"] = 0.9
         response["answers"]["authorized"]["noul"] = 0.99
-        response.update(engine="typesafe/jev-1.14", fallback_reason="liquid/d1.2-ultra HTTP 503")
+        response.update(engine="liquid/d1.3-ultra", fallback_reason="nace-ai/drex-max-v2 HTTP 503")
         with patch.object(server, "jev_route", return_value=("key", "https://example.test", "jev")), patch.object(
             server, "browser_request", side_effect=[self.browser_snapshot("token-1", "ref-1"), self.browser_snapshot("token-2", "ref-2")]
         ), patch.object(server, "jev_evaluate", return_value=response):
@@ -273,7 +273,7 @@ class MCPTests(unittest.TestCase):
         self.assertEqual((result["operation"], result["reason"]), ("BLOCKED", "Choice below material confidence threshold"))
         self.assertEqual(result["signals"], {"complete": 0.99, "consequential": 0.9, "authorized": 0.99})
         self.assertEqual(result["alternatives"], [{"operation": "WAIT", "probability": 0.30}])
-        self.assertEqual((result["engine"], result["fallback_reason"]), ("typesafe/jev-1.14", "liquid/d1.2-ultra HTTP 503"))
+        self.assertEqual((result["engine"], result["fallback_reason"]), ("liquid/d1.3-ultra", "nace-ai/drex-max-v2 HTTP 503"))
 
     def test_risk_classify_uses_whole_words_and_phrases(self):
         self.assertEqual(server.risk_classify("Empty   Trash"), "delete")
@@ -846,7 +846,7 @@ class NativePortTests(unittest.TestCase):
                 self.assertFalse(catalog[name]["inputSchema"]["additionalProperties"])
                 self.assertIn("session", catalog[name]["inputSchema"]["properties"])
                 self.assertNotIn("Not implemented", catalog[name]["description"])
-        self.assertEqual(server.handle({"id": 1, "method": "initialize"})["result"]["serverInfo"]["version"], "1.4.0")
+        self.assertEqual(server.handle({"id": 1, "method": "initialize"})["result"]["serverInfo"]["version"], "1.5.0")
 
     def test_schema_validation_rejects_missing_unknown_and_wrong_types(self):
         for name in self.native.PROPERTIES:
@@ -1272,6 +1272,21 @@ class NativePortTests(unittest.TestCase):
                                                      {"tool": "press_key", "arguments": {"window_id": 0x1234, "key": "Return"}}]})
             turns = sorted(Path(directory).glob("turn-*"))
             self.assertEqual([json.loads((turn / "action.json").read_text())["name"] for turn in turns], ["click", "press_key"])
+
+    def test_run_steps_stops_before_the_next_step_after_two_user_escs(self):
+        # The user's Esc-pair stop must halt run_steps before its next step runs.
+        steps = [{"tool": "click", "arguments": {"window_id": 0x1234, "x": 1, "y": 2}},
+                 {"tool": "type_text", "arguments": {"window_id": 0x1234, "text": "Ada"}}]
+        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
+            server, "run_cli", return_value=""
+        ) as run, patch.object(self.native, "stop_requests", side_effect=[0, 1]):
+            result = server.call_tool("run_steps", {"steps": steps})
+        output = json.loads(result["content"][0]["text"])
+        self.assertTrue(result["isError"])
+        self.assertEqual((output["failed_step"], output["completed"], len(output["results"])), (1, 1, 2))
+        self.assertEqual(output["results"][1], {"tool": "type_text", "ok": False, "text": "stopped: the user pressed Esc twice"})
+        self.assertEqual(len(sent(run, "click")), 1)
+        self.assertEqual(len(sent(run, "type")), 0)
 
     def test_health_reports_missing_idle_check(self):
         with patch.object(server.shutil, "which", return_value=None):
@@ -1861,7 +1876,7 @@ if __name__ == "__main__": unittest.main()
 
 
 class DecisionRoutingTests(unittest.TestCase):
-    """d1.2-ultra answers every decision; Jev answers only when d1.2-ultra cannot be reached."""
+    """drex-max-v2 answers every decision; d1.3-ultra answers only when drex-max-v2 cannot be reached."""
 
     request = {"state": {"goal": "Click Save"}, "questions": {"q": {"type": "noul", "instructions": "?"}}}
     answered = {"answers": {"q": {"type": "noul", "noul": 0.9}}}
@@ -1895,54 +1910,54 @@ class DecisionRoutingTests(unittest.TestCase):
 
         return calls, patch.object(server.urllib.request, "urlopen", side_effect=urlopen)
 
-    def test_openrouter_key_always_routes_to_d12_ultra_with_jev_fallback(self):
+    def test_openrouter_key_always_routes_to_drex_max_v2_with_d13_fallback(self):
         with patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-key", "TYPESAFE_API_KEY": "ts-key"}, clear=True):
             # The owner chose OpenRouter for every decision, so a Jev key beside it must not win.
             self.assertEqual(server.jev_route(), ("or-key", "https://openrouter.ai/api/alpha/decisions",
-                                                  "liquid/d1.2-ultra", "typesafe/jev-1.14"))
+                                                  "nace-ai/drex-max-v2", "liquid/d1.3-ultra"))
         with patch.dict(os.environ, {"JEV_API_KEY": "jev-key", "TYPESAFE_API_KEY": "ts-key"}, clear=True):
             self.assertEqual(server.jev_route(), ("jev-key", "https://api.typesafe.ai/v1/systemone", "jev-latest", None))
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(server.jev_route())
 
-    def test_d12_ultra_answers_and_names_the_model_that_served_it(self):
-        calls, urlopen = self.scripted({"liquid/d1.2-ultra": dict(self.answered, model="liquid/d1.2-ultra-20261116")})
+    def test_drex_max_v2_answers_and_names_the_model_that_served_it(self):
+        calls, urlopen = self.scripted({"nace-ai/drex-max-v2": dict(self.answered, model="nace-ai/drex-max-v2-20261214")})
         with patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-key"}, clear=True), urlopen:
             response = server.jev_evaluate(dict(self.request))
-        self.assertEqual(response["engine"], "liquid/d1.2-ultra-20261116")
+        self.assertEqual(response["engine"], "nace-ai/drex-max-v2-20261214")
         self.assertNotIn("fallback_reason", response)
-        self.assertEqual([call["model"] for call in calls], ["liquid/d1.2-ultra"])
+        self.assertEqual([call["model"] for call in calls], ["nace-ai/drex-max-v2"])
         self.assertEqual(calls[0]["auth"], "Bearer or-key")
-        # A short primary timeout leaves time for Jev when d1.2-ultra hangs.
+        # A short primary timeout leaves time for the fallback when drex-max-v2 hangs.
         self.assertEqual(calls[0]["timeout"], 5)
 
-    def test_unreachable_d12_ultra_falls_back_to_jev_and_says_why(self):
+    def test_unreachable_drex_max_v2_falls_back_to_d13_and_says_why(self):
         for failure in (503, 429, 404, TimeoutError("slow"), server.URLError(ConnectionRefusedError())):
             with self.subTest(failure=failure):
-                calls, urlopen = self.scripted({"liquid/d1.2-ultra": failure, "typesafe/jev-1.14": self.answered})
+                calls, urlopen = self.scripted({"nace-ai/drex-max-v2": failure, "liquid/d1.3-ultra": self.answered})
                 with patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-key"}, clear=True), urlopen:
                     response = server.jev_evaluate(dict(self.request))
-                self.assertEqual([call["model"] for call in calls], ["liquid/d1.2-ultra", "typesafe/jev-1.14"])
-                self.assertEqual(response["engine"], "typesafe/jev-1.14")
-                self.assertTrue(response["fallback_reason"].startswith("liquid/d1.2-ultra "), response["fallback_reason"])
+                self.assertEqual([call["model"] for call in calls], ["nace-ai/drex-max-v2", "liquid/d1.3-ultra"])
+                self.assertEqual(response["engine"], "liquid/d1.3-ultra")
+                self.assertTrue(response["fallback_reason"].startswith("nace-ai/drex-max-v2 "), response["fallback_reason"])
                 self.assertEqual(response["answers"]["q"]["noul"], 0.9)
 
-    def test_rejected_request_fails_loud_instead_of_hiding_the_bug_behind_jev(self):
+    def test_rejected_request_fails_loud_instead_of_hiding_the_bug_behind_the_fallback(self):
         for status in (400, 401, 402, 422):
             with self.subTest(status=status):
-                calls, urlopen = self.scripted({"liquid/d1.2-ultra": status, "typesafe/jev-1.14": self.answered})
+                calls, urlopen = self.scripted({"nace-ai/drex-max-v2": status, "liquid/d1.3-ultra": self.answered})
                 with patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-key"}, clear=True), urlopen:
                     with self.assertRaisesRegex(server.Unsupported, f"HTTP {status}"):
                         server.jev_evaluate(dict(self.request))
-                self.assertEqual([call["model"] for call in calls], ["liquid/d1.2-ultra"])
+                self.assertEqual([call["model"] for call in calls], ["nace-ai/drex-max-v2"])
 
     def test_both_models_down_is_an_error_naming_both(self):
-        calls, urlopen = self.scripted({"liquid/d1.2-ultra": 503, "typesafe/jev-1.14": 502})
+        calls, urlopen = self.scripted({"nace-ai/drex-max-v2": 503, "liquid/d1.3-ultra": 502})
         with patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-key"}, clear=True), urlopen:
             with self.assertRaises(server.Unsupported) as raised:
                 server.jev_evaluate(dict(self.request))
-        self.assertIn("liquid/d1.2-ultra HTTP 503", str(raised.exception))
-        self.assertIn("typesafe/jev-1.14 HTTP 502", str(raised.exception))
+        self.assertIn("nace-ai/drex-max-v2 HTTP 503", str(raised.exception))
+        self.assertIn("liquid/d1.3-ultra HTTP 502", str(raised.exception))
 
     def test_direct_jev_route_has_no_fallback(self):
         calls, urlopen = self.scripted({"jev-latest": 503})
@@ -1952,12 +1967,12 @@ class DecisionRoutingTests(unittest.TestCase):
         self.assertEqual([(call["model"], call["timeout"]) for call in calls], [("jev-latest", 12)])
 
     def test_image_request_keeps_its_image_on_fallback_and_gets_a_longer_timeout(self):
-        calls, urlopen = self.scripted({"liquid/d1.2-ultra": 503, "typesafe/jev-1.14": self.answered})
+        calls, urlopen = self.scripted({"nace-ai/drex-max-v2": 503, "liquid/d1.3-ultra": self.answered})
         state = server.state_with_image({"goal": "Click Save"}, "data:image/png;base64,AAAA")
         with patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-key"}, clear=True), urlopen:
             server.jev_evaluate({"state": state, "questions": self.request["questions"]})
         self.assertEqual(calls[0]["timeout"], 10)
-        # Jev on OpenRouter reads images up to 1024 px, so the fallback decides from the same evidence.
+        # Both OpenRouter models read images up to 1024 px, so the fallback decides from the same evidence.
         for call in calls:
             image, text = call["body"]["state"]
             self.assertEqual(image, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}})
@@ -2032,7 +2047,7 @@ class AtspiTreeTests(unittest.TestCase):
         answer = {"answers": {"next": {"choice": "e1", "probabilities": {"e0": 0.0, "e1": 1.0, "WAIT": 0.0, "DONE": 0.0, "BLOCKED": 0.0},
                                        "confidence": 0.95},
                               "complete": {"noul": 0.0}, "consequential": {"noul": 0.0}, "authorized": {"noul": 0.0}},
-                  "engine": "liquid/d1.2-ultra-20261116"}
+                  "engine": "nace-ai/drex-max-v2-20261214"}
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server.cua_native, "human_guard"), patch.object(
             server.atspi_tree, "snapshot", return_value=("ax-token", nodes)
         ), patch.object(server, "jev_route", return_value=route), patch.object(
@@ -2079,10 +2094,10 @@ class AtspiTreeTests(unittest.TestCase):
             ) as evaluate:
                 result = server.call_tool("verify_state", {"window_id": self.window["window_id"], "expect": {"criteria": ["Wi-Fi is on"]}})
             return json.loads(result["content"][0]["text"]), evaluate
-        result, evaluate = verify([{"answers": {"criterion_0": {"noul": 0.97}}, "engine": "liquid/d1.2-ultra-20261116"}])
+        result, evaluate = verify([{"answers": {"criterion_0": {"noul": 0.97}}, "engine": "nace-ai/drex-max-v2-20261214"}])
         criterion = result["criteria"][0]
         self.assertEqual((criterion["status"], criterion["probability"], criterion["image_attached"]), ("pass", 0.97, True))
-        self.assertEqual(criterion["engine"], "liquid/d1.2-ultra-20261116")
+        self.assertEqual(criterion["engine"], "nace-ai/drex-max-v2-20261214")
         self.assertIsInstance(evaluate.call_args.args[0]["state"], list)
         result, _ = verify(server.Unsupported("Decision request failed (unreachable)"))
         self.assertEqual(result["criteria"][0]["status"], "unknown")
@@ -2122,7 +2137,7 @@ class SubtaskTests(unittest.TestCase):
         for name in questions:
             if name.startswith("verify_"):
                 answers[name] = {"noul": verify}
-        return {"answers": answers, "engine": "liquid/d1.2-ultra-20261116"}
+        return {"answers": answers, "engine": "nace-ai/drex-max-v2-20261214"}
 
     def run_task(self, task, trees, script, *, click=None, set_value=None):
         requests = []
@@ -2155,7 +2170,7 @@ class SubtaskTests(unittest.TestCase):
         # The value went into the field, yet neither the model nor the caller ever saw it.
         self.assertNotIn("hunter2", json.dumps(requests))
         self.assertNotIn("hunter2", json.dumps(result))
-        self.assertEqual(result["history"][0]["engine"], "liquid/d1.2-ultra-20261116")
+        self.assertEqual(result["history"][0]["engine"], "nace-ai/drex-max-v2-20261214")
         self.assertIn("Status: Ready", json.dumps(requests[0]["state"]["texts"]))
 
     def test_risky_control_is_withheld_and_a_forged_choice_is_not_executed(self):
@@ -2173,7 +2188,7 @@ class SubtaskTests(unittest.TestCase):
         tree = [AtspiTreeTests.item(0, "frame", "Form"), AtspiTreeTests.item(1, "button", "Save", parent="ax_0", actions=["click"])]
         result, requests, clicked, _ = self.run_task({"goal": "Save", "verification": ["Saved"]}, [tree],
                                                      lambda request, index: self.answer(request, "CLICK", "NONE"))
-        # d1.2-ultra rejects a one-option choice with HTTP 422; NONE also lets the model refuse the only control.
+        # drex-max-v2 rejects a one-option choice with HTTP 422; NONE also lets the model refuse the only control.
         self.assertEqual(sorted(requests[0]["questions"]["target"]["criteria"]), ["NONE", "ax_1"])
         self.assertEqual((result["status"], result["reason"]), ("NEEDS_AGENT", "model chose none of the offered elements"))
         clicked.assert_not_called()
@@ -2197,6 +2212,14 @@ class SubtaskTests(unittest.TestCase):
         clicked.assert_not_called()
         written.assert_not_called()
 
+    def test_esc_pair_stops_the_loop_before_the_next_step(self):
+        # A user Esc-pair stop must end run_subtask without another decision or action.
+        with patch.object(server.cua_native, "stop_requests", side_effect=[0, 1]):
+            result, requests, clicked, _ = self.run_task({"goal": "Save", "verification": ["Saved"]}, [self.nodes()],
+                                                         lambda request, index: self.answer(request, "CLICK", "ax_3"))
+        self.assertEqual((result["status"], result["reason"]), ("NEEDS_AGENT", "stopped: the user pressed Esc twice"))
+        self.assertEqual((result["actions_taken"], len(requests), clicked.call_count), (1, 1, 1))
+
     def test_invalid_subtasks_are_refused_without_echoing_inputs(self):
         for task, field in (({"goal": "x"}, "verification"), ({"goal": "x", "verification": ["v"], "shortcuts": {"MOD+S": "Save"}}, "shortcuts"),
                             ({"goal": "x", "verification": ["v"], "inputs": {"pin": "9921"}, "secret_inputs": ["code"]}, "secret_inputs")):
@@ -2206,6 +2229,33 @@ class SubtaskTests(unittest.TestCase):
                 server.call_tool("run_subtask", {"target_pid": 77, "target_window_id": 4194311, **task})
             self.assertIn(field, str(raised.exception))
             self.assertNotIn("9921", str(raised.exception))
+
+
+class EscStopTests(unittest.TestCase):
+    """Esc-pair stop: user Escape from XI2 raw events stops runs; XTEST and other keys do not."""
+
+    def test_two_esc_presses_within_one_second_count_one_stop(self):
+        # The stop needs two presses inside the one-second window, not one or a slow pair.
+        pairs = server.cua_native.EscPairs()
+        pairs.press(10.0)
+        pairs.press(10.5)
+        self.assertEqual(pairs.stops, 1)
+        slow = server.cua_native.EscPairs()
+        slow.press(10.0)
+        slow.press(11.5)
+        self.assertEqual(slow.stops, 0)
+        three = server.cua_native.EscPairs()
+        for t in (10.0, 10.2, 10.4):
+            three.press(t)
+        self.assertEqual(three.stops, 1)
+
+    def test_only_non_xtest_non_repeat_user_escape_counts(self):
+        # Esc sent by linux-use comes from the XTEST source, and autorepeat is not a fresh press.
+        decide = server.cua_native.is_user_escape
+        self.assertTrue(decide(9, 7, 0, 9, 5))
+        self.assertFalse(decide(9, 5, 0, 9, 5))
+        self.assertFalse(decide(38, 7, 0, 9, 5))
+        self.assertFalse(decide(9, 7, 1 << 16, 9, 5))
 
 
 class ElementCheckTests(unittest.TestCase):

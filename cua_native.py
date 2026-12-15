@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 CONFIG_PATH = Path.home() / ".linux-use/config.json"
@@ -117,7 +118,7 @@ for tool in MUTATIONS - {"run_steps"}:  # each step carries its own
 LEGACY_MUTATIONS = {"restore_window", "left_click", "type", "key", "scroll", "click_element",
                     "native_visual_execute", "browser_open", "browser_act", "browser_close"}
 DESCRIPTIONS = {
-    "verify_state": "Verify exact window conditions, AT-SPI element checks (element_exists, element_value, focused_element) or 1-8 natural-language criteria (200 characters each), judged by the decision model (liquid/d1.2-ultra, Jev on fallback). browser:true uses owned Chrome labels only; otherwise the window title, AT-SPI labels and, for one window, its screenshot (1024 px; none with a password field). Each criterion reports probability, engine and image_attached. No key returns unknown with filtered evidence.",
+    "verify_state": "Verify exact window conditions, AT-SPI element checks (element_exists, element_value, focused_element) or 1-8 natural-language criteria (200 characters each), judged by the decision model (nace-ai/drex-max-v2, liquid/d1.3-ultra on fallback). browser:true uses owned Chrome labels only; otherwise the window title, AT-SPI labels and, for one window, its screenshot (1024 px; none with a password field). Each criterion reports probability, engine and image_attached. No key returns unknown with filtered evidence.",
     "list_apps": "List X11 window-owning processes and installed desktop applications.",
     "launch_app": "Launch exactly one name, desktop_id, or command detached without activating its windows; return PID and new windows.",
     "get_accessibility_tree": "X11 desktop window summary with geometry, stacking order and active window; not an AT-SPI element tree.",
@@ -131,7 +132,7 @@ DESCRIPTIONS = {
     "clipboard_read": "Read the clipboard; its text is returned only when include_text is true.",
     "clipboard_write": "Replace the clipboard with exactly one of text, image_path (PNG) or file_path. Paths must be absolute and contain no symlinks.",
     "set_config": "Persist allow_without_activity_check and max_image_dimension (long-edge limit of screenshots, default 1366; 0 keeps the native frame) in ~/.linux-use/config.json.",
-    "run_steps": "Run up to 32 tool calls in order in one round trip, stopping at the first that fails, then optionally take one screenshot (observe: the arguments of screenshot). Use it to act and look together: steps:[{tool, arguments}]. Each step is validated, guarded and recorded like its own call; step results are text; a step cannot be run_steps or replay_trajectory.",
+    "run_steps": "Run up to 32 tool calls in order in one round trip, stopping at the first that fails, then optionally take one screenshot (observe: the arguments of screenshot). Use it to act and look together: steps:[{tool, arguments}]. Each step is validated, guarded and recorded like its own call; step results are text; a step cannot be run_steps or replay_trajectory. Pressing Esc twice within 1 s stops it before the next step.",
     "replay_trajectory": "Replay recorded mutations in order with current human-activity and argument checks; does not bypass stale tokens.",
 }
 
@@ -273,6 +274,152 @@ def inject(s, *command):
         AGENT_INPUT["at"] = time.monotonic()
 
 
+class EscPairs:
+    """Count pairs of Esc presses no more than 1 s apart."""
+    def __init__(self):
+        self.stops = 0
+        self.pending = None
+        self.lock = threading.Lock()
+
+    def press(self, t):
+        with self.lock:
+            if self.pending is not None and 0 <= t - self.pending <= 1.0:
+                self.stops += 1
+                self.pending = None
+            else:
+                self.pending = t
+
+
+def is_user_escape(detail, sourceid, flags, escape_keycode, xtest_id):
+    """User Esc: Escape keycode, not XTEST source and without XIKeyRepeat."""
+    return detail == escape_keycode and sourceid != xtest_id and not flags & (1 << 16)
+
+
+class XGenericEventCookie(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("extension", ctypes.c_int), ("evtype", ctypes.c_int),
+                ("cookie", ctypes.c_uint), ("data", ctypes.c_void_p)]
+
+
+class XIRawEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("extension", ctypes.c_int), ("evtype", ctypes.c_int),
+                ("time", ctypes.c_ulong), ("deviceid", ctypes.c_int), ("sourceid", ctypes.c_int),
+                ("detail", ctypes.c_int), ("flags", ctypes.c_int)]
+
+
+class XIEventMask(ctypes.Structure):
+    _fields_ = [("deviceid", ctypes.c_int), ("mask_len", ctypes.c_int), ("mask", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+class XIDeviceInfo(ctypes.Structure):
+    _fields_ = [("deviceid", ctypes.c_int), ("name", ctypes.c_char_p), ("use", ctypes.c_int),
+                ("attachment", ctypes.c_int), ("enabled", ctypes.c_int), ("num_classes", ctypes.c_int),
+                ("classes", ctypes.c_void_p)]
+
+
+def xi_libs():
+    """Load libX11 and libXi with the XI2 signatures the watcher uses."""
+    x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+    xi = ctypes.CDLL(ctypes.util.find_library("Xi") or "libXi.so.6")
+    x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [ctypes.c_char_p], ctypes.c_void_p
+    x11.XCloseDisplay.argtypes, x11.XCloseDisplay.restype = [ctypes.c_void_p], ctypes.c_int
+    x11.XDefaultRootWindow.argtypes, x11.XDefaultRootWindow.restype = [ctypes.c_void_p], ctypes.c_ulong
+    x11.XQueryExtension.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int),
+                                    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    x11.XQueryExtension.restype = ctypes.c_int
+    x11.XFlush.argtypes, x11.XFlush.restype = [ctypes.c_void_p], ctypes.c_int
+    x11.XNextEvent.argtypes, x11.XNextEvent.restype = [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int
+    x11.XGetEventData.argtypes, x11.XGetEventData.restype = [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int
+    x11.XFreeEventData.argtypes, x11.XFreeEventData.restype = [ctypes.c_void_p, ctypes.c_void_p], None
+    x11.XKeysymToKeycode.argtypes, x11.XKeysymToKeycode.restype = [ctypes.c_void_p, ctypes.c_ulong], ctypes.c_uint
+    x11.XStringToKeysym.argtypes, x11.XStringToKeysym.restype = [ctypes.c_char_p], ctypes.c_ulong
+    xi.XISelectEvents.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XIEventMask), ctypes.c_int]
+    xi.XISelectEvents.restype = ctypes.c_int
+    xi.XIQueryDevice.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    xi.XIQueryDevice.restype = ctypes.POINTER(XIDeviceInfo)
+    xi.XIFreeDeviceInfo.argtypes, xi.XIFreeDeviceInfo.restype = [ctypes.POINTER(XIDeviceInfo)], None
+    return x11, xi
+
+
+def xi_available():
+    try:
+        xi_libs()
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+def xtest_device_id(dpy, xi):
+    """Device id of the Virtual core XTEST keyboard, or None."""
+    count = ctypes.c_int()
+    devices = xi.XIQueryDevice(dpy, 0, ctypes.byref(count))
+    if not devices:
+        return None
+    try:
+        for index in range(count.value):
+            if devices[index].name == b"Virtual core XTEST keyboard":
+                return devices[index].deviceid
+    finally:
+        xi.XIFreeDeviceInfo(devices)
+    return None
+
+
+ESC = {"pairs": EscPairs(), "started": False, "lock": threading.Lock()}
+
+
+def esc_watch(pairs):
+    """Watch XI2 RawKeyPress only on a dedicated X connection; any failure leaves the count unchanged."""
+    try:
+        x11, xi = xi_libs()
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return
+        try:
+            opcode, event, error = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+            if not x11.XQueryExtension(dpy, b"XInputExtension", ctypes.byref(opcode), ctypes.byref(event), ctypes.byref(error)):
+                return
+            xtest = xtest_device_id(dpy, xi)
+            if xtest is None:
+                return
+            escape = x11.XKeysymToKeycode(dpy, x11.XStringToKeysym(b"Escape")) or 9
+            mask = (ctypes.c_ubyte * 2)()
+            mask[13 >> 3] |= 1 << (13 & 7)
+            select = XIEventMask(1, 2, ctypes.cast(mask, ctypes.POINTER(ctypes.c_ubyte)))
+            if xi.XISelectEvents(dpy, x11.XDefaultRootWindow(dpy), ctypes.byref(select), 1) != 0:
+                return
+            x11.XFlush(dpy)
+            buffer = (ctypes.c_long * 24)()
+            while True:
+                x11.XNextEvent(dpy, ctypes.byref(buffer))
+                cookie = ctypes.cast(buffer, ctypes.POINTER(XGenericEventCookie)).contents
+                if cookie.type != 35 or cookie.extension != opcode.value or not x11.XGetEventData(dpy, ctypes.byref(buffer)):
+                    continue
+                try:
+                    if cookie.evtype == 13:
+                        raw = ctypes.cast(cookie.data, ctypes.POINTER(XIRawEvent)).contents
+                        if is_user_escape(raw.detail, raw.sourceid, raw.flags, escape, xtest):
+                            pairs.press(time.monotonic())
+                finally:
+                    x11.XFreeEventData(dpy, ctypes.byref(buffer))
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        return
+
+
+def stop_requests(s):
+    """User Esc-pair stop count; the first call lazily starts the XI2 raw-key watcher once."""
+    if not ESC["started"]:
+        with ESC["lock"]:
+            if not ESC["started"]:
+                ESC["started"] = True
+                status = health(s)
+                if status["x11"] and status["esc_stop"] == "available":
+                    threading.Thread(target=esc_watch, args=(ESC["pairs"],), daemon=True).start()
+    return ESC["pairs"].stops
+
+
 def health(s):
     utilities = {name: shutil.which(name) for name in ("wmctrl", "xdotool", "xwd", "convert", "magick", "xprop", "xdpyinfo", "xrandr", "xprintidle", "xclip", "xsel", "ffmpeg")}
     try:
@@ -282,9 +429,11 @@ def health(s):
         atspi_available = True
     except (ImportError, ValueError):
         atspi_available = False
-    return {"x11": bool(os.environ.get("DISPLAY")) and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland",
+    x11_ok = bool(os.environ.get("DISPLAY")) and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland"
+    return {"x11": x11_ok,
             "session_type": os.environ.get("XDG_SESSION_TYPE"), "utilities": utilities,
             "human_activity_check": "available" if utilities["xprintidle"] else "skipped: xprintidle is not installed",
+            "esc_stop": "available" if x11_ok and xi_available() else "skipped: libXi is not available",
             "atspi_available": atspi_available, "accessibility": "AT-SPI available" if atspi_available else "unsupported: python gi Atspi unavailable"}
 
 
@@ -1141,7 +1290,12 @@ def dispatch(s, name, args):
     if name == "run_steps":
         # Acting and looking used to be separate round trips with the window free to change between them.
         steps, results, failed = args["steps"], [], None
+        stops = stop_requests(s)
         for index, step in enumerate(steps):
+            if index and stop_requests(s) != stops:
+                results.append({"tool": step.get("tool", ""), "ok": False, "text": "stopped: the user pressed Esc twice"})
+                failed = index
+                break
             if step["tool"] not in s.BASE_TOOLS or step["tool"] in ("run_steps", "replay_trajectory"):
                 results.append({"tool": step["tool"], "ok": False, "text": "not a tool that can run as a step"})
                 failed = index

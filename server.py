@@ -330,12 +330,13 @@ def descriptions(name):
                                         "Waits for the window to react and reports effect: ui_changed when AT-SPI events arrived, otherwise unverified "
                                         "(not proof of no effect). A changed or removed element returns stale_state_token.")
     if name == "run_subtask": return ("Requires OPENROUTER_API_KEY or a Jev key and python gi Atspi. Runs a bounded loop (max_actions, default 30) that reads "
-                                      "the exact window's AT-SPI tree, asks the decision model (liquid/d1.2-ultra, Jev on fallback; no screenshot) for one "
+                                      "the exact window's AT-SPI tree, asks the decision model (nace-ai/drex-max-v2, liquid/d1.3-ultra on fallback; no screenshot) for one "
                                       "step (CLICK, SET_VALUE, WAIT, DONE, BLOCKED or NEEDS_INPUT), acts through AT-SPI and reads again. Literal text "
                                       "comes only from inputs; secret_inputs are typed but never sent to the model, returned or logged. Risky controls "
                                       "(delete, send, purchase, close) are withheld unless in allowed_risks. No keyboard shortcuts on Linux. Stops with "
-                                      "SUBTASK_COMPLETE, BLOCKED, NEEDS_INPUT, NEEDS_AGENT or DRY_RUN, and on human activity.")
-    if name == "jev_decide": return ("Ask the decision model (liquid/d1.2-ultra; Jev on fallback, see engine and fallback_reason) for one next step. "
+                                      "SUBTASK_COMPLETE, BLOCKED, NEEDS_INPUT, NEEDS_AGENT or DRY_RUN, and on human activity. "
+                                      "Pressing Esc twice within 1 s stops it before the next step.")
+    if name == "jev_decide": return ("Ask the decision model (nace-ai/drex-max-v2; liquid/d1.3-ultra on fallback, see engine and fallback_reason) for one next step. "
                                      "With target_pid and target_window_id it reads the window's AT-SPI controls and sends them with the window screenshot "
                                      "(1024 px; none when AT-SPI shows a password field; see image_attached) and proposes click_element with element_id and "
                                      "expected_state_token. With browser:true or no target it advises on the owned Chrome tab from its labels and proposes "
@@ -644,7 +645,7 @@ def handle(message):
     if method.startswith("notifications/") or ident is None:
         return None
     if method == "initialize":
-        return {"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "linux-use", "version": "1.4.0"}, "instructions": "Read the installed linux-use skill before using these tools (repository: skills/linux-use/SKILL.md). Track resources created by this task and clean them up on success, failure, or cancellation before responding. Preserve pre-existing resources, user takeovers, and requested deliverables. After each browser use, call browser_close on the same MCP connection and verify the result plus browser_status; released does not mean closed. Report cleanup that cannot be verified. Linux native desktop controls are X11-only. Native app lifecycle, desktop state, background/foreground input, clipboard, window frames, config, sessions, agent cursor and trajectory recording/replay are available; health_report reports utility and human-activity-check availability. Foreground delivery restores prior focus; move_cursor window scope only moves the overlay. doctor/list_windows and explicit wmctrl restore_window plus xwd/ImageMagick screenshots and xdotool click/type/key/scroll for exact windows with fresh state tokens are available when their utilities exist. Chrome automation is available through the separately registered extension: call browser_status and use the browser tools when its state is connected; browser_snapshot takes query to return only matching controls. On human_activity in your tab, browser_close it and browser_open a new background tab; if the work must stay in that tab, retry with allow_while_user_active: true unless the user said not to interrupt them. A JavaScript dialog comes back as dialog; answer it with browser_dialog. tab_unresponsive means the page did not answer within 30 seconds and its tab was released; open a new one. With OPENROUTER_API_KEY (or a Jev key), jev_decide, verify_state criteria and run_subtask give cheap typed decisions from liquid/d1.2-ultra, with Jev only as fallback; engine names the model that answered. Prefer them over reading screenshots yourself. For a native window, get_ui_tree reads its AT-SPI elements; click_element and set_value act on an ax_<n> id with that read's state_token, without moving the pointer, and report effect (ui_changed, or unverified: read again before repeating). jev_decide with target_pid/target_window_id and native verify_state also send the window screenshot (1024 px) unless AT-SPI shows a password field; field values never go as text. jev_decide with browser:true or no target advises on the owned Chrome tab from its labels. Proposals are never executed by the tool, and without a key jev_decide returns DEFER_TO_LLM candidates; risky controls (delete/send/purchase/close) need allowed_risks, and browser_act returns a fresh snapshot, so earlier refs are stale. For other native windows, screenshot returns an image to the MCP caller's visual model; that model may submit a one-use native_visual_propose tied to the image target/token, then native_visual_execute revalidates before input. This token does not prove proposal origin. Window restoration changes the active window and is explicit."}}
+        return {"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "linux-use", "version": "1.5.0"}, "instructions": "Read the installed linux-use skill before using these tools (repository: skills/linux-use/SKILL.md). Track resources created by this task and clean them up on success, failure, or cancellation before responding. Preserve pre-existing resources, user takeovers, and requested deliverables. After each browser use, call browser_close on the same MCP connection and verify the result plus browser_status; released does not mean closed. Report cleanup that cannot be verified. Linux native desktop controls are X11-only. Native app lifecycle, desktop state, background/foreground input, clipboard, window frames, config, sessions, agent cursor and trajectory recording/replay are available; health_report reports utility and human-activity-check availability. Foreground delivery restores prior focus; move_cursor window scope only moves the overlay. doctor/list_windows and explicit wmctrl restore_window plus xwd/ImageMagick screenshots and xdotool click/type/key/scroll for exact windows with fresh state tokens are available when their utilities exist. Chrome automation is available through the separately registered extension: call browser_status and use the browser tools when its state is connected; browser_snapshot takes query to return only matching controls. On human_activity in your tab, browser_close it and browser_open a new background tab; if the work must stay in that tab, retry with allow_while_user_active: true unless the user said not to interrupt them. A JavaScript dialog comes back as dialog; answer it with browser_dialog. tab_unresponsive means the page did not answer within 30 seconds and its tab was released; open a new one. With OPENROUTER_API_KEY (or a Jev key), jev_decide, verify_state criteria and run_subtask give cheap typed decisions from nace-ai/drex-max-v2, with liquid/d1.3-ultra only as fallback; engine names the model that answered. Prefer them over reading screenshots yourself. For a native window, get_ui_tree reads its AT-SPI elements; click_element and set_value act on an ax_<n> id with that read's state_token, without moving the pointer, and report effect (ui_changed, or unverified: read again before repeating). jev_decide with target_pid/target_window_id and native verify_state also send the window screenshot (1024 px) unless AT-SPI shows a password field; field values never go as text. jev_decide with browser:true or no target advises on the owned Chrome tab from its labels. Proposals are never executed by the tool, and without a key jev_decide returns DEFER_TO_LLM candidates; risky controls (delete/send/purchase/close) need allowed_risks, and browser_act returns a fresh snapshot, so earlier refs are stale. For other native windows, screenshot returns an image to the MCP caller's visual model; that model may submit a one-use native_visual_propose tied to the image target/token, then native_visual_execute revalidates before input. This token does not prove proposal origin. Window restoration changes the active window and is explicit."}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": ident, "result": {"tools": schemas()}}
     if method == "tools/call":
@@ -920,13 +921,13 @@ def verify_criteria(criteria, *, browser=False, windows=None):
             "criteria": results, "evidence": evidence}
 
 
-PRIMARY_DECISION_MODEL = "liquid/d1.2-ultra"
-FALLBACK_DECISION_MODEL = "typesafe/jev-1.14"
+PRIMARY_DECISION_MODEL = "nace-ai/drex-max-v2"
+FALLBACK_DECISION_MODEL = "liquid/d1.3-ultra"
 
 
 def jev_route():
-    """OPENROUTER_API_KEY sends every decision to d1.2-ultra, with Jev on the same endpoint as fallback;
-    a Jev key alone keeps the direct TypeSafe route, which has no fallback."""
+    """OPENROUTER_API_KEY sends every decision to nace-ai/drex-max-v2, with liquid/d1.3-ultra on the same
+    endpoint as fallback; a Jev key alone keeps the direct TypeSafe route, which has no fallback."""
     key = os.environ.get("OPENROUTER_API_KEY")
     if key:
         return key, "https://openrouter.ai/api/alpha/decisions", PRIMARY_DECISION_MODEL, FALLBACK_DECISION_MODEL
@@ -1135,8 +1136,8 @@ DECISION_IMAGE_MAX_ENCODED = 3_000_000
 
 
 def decision_image(window):
-    """The exact window at 1024 px on its long edge, as a data URL: d1.2-ultra and Jev both accept that
-    size (Jev rejects larger frames), and it costs about a thousand input tokens."""
+    """The exact window at 1024 px on its long edge, as a data URL: nace-ai/drex-max-v2 and liquid/d1.3-ultra
+    both accept that size, and it costs about a thousand input tokens."""
     try:
         png = screenshot_png(window["window_id"], dimension=DECISION_IMAGE_DIMENSION)
     except Unsupported:

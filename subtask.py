@@ -251,8 +251,11 @@ def run(s, args):
             return None, None, "observation failed: " + redactor.text(exc)[:500]
         return token, nodes, None
 
+    stops = s.cua_native.stop_requests(s)
     while True:
         step += 1
+        if step > 1 and s.cua_native.stop_requests(s) != stops:
+            return finish("NEEDS_AGENT", "stopped: the user pressed Esc twice")
         started = time.monotonic()
         token, nodes, failure = observe()
         if failure:
