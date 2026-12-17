@@ -1,7 +1,10 @@
+import base64
 import contextlib
 import json
 import os
 import fcntl
+import shutil
+import subprocess
 import io
 import socket
 import struct
@@ -23,6 +26,11 @@ def sent(run, verb):
 def png(width, height, tag=b""):
     """The first bytes of a PNG of this size: enough for the server to read its IHDR."""
     return b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", width, height) + tag
+
+
+# A real 5x3 JPEG for hosts without ImageMagick; the test generates one with ImageMagick when available.
+TINY_JPEG = base64.b64decode("/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAABaADAAQAAAABAAAAAwAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAwAFAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A+O6KKK/Ez+jD/9k=")
+SOF2_8X5 = b"\xff\xd8\xff\xc2\x00\x0b\x08\x00\x05\x00\x08\x01\x01\x11\x00\xff\xd9"
 
 
 class MCPTests(unittest.TestCase):
@@ -53,6 +61,41 @@ class MCPTests(unittest.TestCase):
         config_patch.start()
         self.addCleanup(config_patch.stop)
 
+    def test_startup_hooks_run_only_for_the_server_path(self):
+        # Warmups must never delay stdin or run for subcommands such as chrome-native-host.
+        with patch.object(server, "prewarm_decision") as prewarm, patch.object(server, "start_esc_watcher") as esc, patch.object(
+            server.sys, "argv", ["server.py", "chrome-native-host", "chrome-extension://" + "a" * 32 + "/"]
+        ), patch.object(server, "native_host") as host:
+            self.assertEqual(server.main(), 0)
+        host.assert_called_once_with()
+        prewarm.assert_not_called()
+        esc.assert_not_called()
+        with patch.object(server, "prewarm_decision") as prewarm, patch.object(server, "start_esc_watcher") as esc, patch.object(
+            server.sys, "argv", ["server.py"]
+        ), patch.object(server.sys, "stdin", io.StringIO("")), patch.object(server, "close_browser_on_exit"):
+            self.assertIsNone(server.main())
+        prewarm.assert_called_once_with()
+        esc.assert_called_once_with()
+
+    def test_decision_prewarm_skips_without_openrouter_key(self):
+        # No key means no decision endpoint to warm.
+        with patch.dict(os.environ, {}, clear=True), patch.object(server.threading, "Thread") as thread:
+            server.prewarm_decision()
+        thread.assert_not_called()
+
+    def test_decision_prewarm_heads_models_in_a_daemon_thread(self):
+        # urllib does not pool connections; this only warms DNS and the TLS session cache.
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-key"}, clear=True), patch.object(
+            server.threading, "Thread"
+        ) as thread, patch.object(server.urllib.request, "urlopen", side_effect=server.URLError("offline")) as open_url:
+            server.prewarm_decision()
+            self.assertTrue(thread.call_args.kwargs["daemon"])
+            thread.return_value.start.assert_called_once_with()
+            thread.call_args.kwargs["target"]()
+        request = open_url.call_args.args[0]
+        self.assertEqual((request.get_method(), request.full_url), ("HEAD", "https://openrouter.ai/api/v1/models"))
+        self.assertEqual(open_url.call_args.kwargs, {"timeout": 3})
+
     def test_initialize_and_tools_contract(self):
         init = server.handle({"jsonrpc":"2.0", "id":1, "method":"initialize"})
         self.assertEqual(init["result"]["protocolVersion"], "2024-11-05")
@@ -69,7 +112,7 @@ class MCPTests(unittest.TestCase):
         # click computed from the expected size missed. The refusal is a tool result the model reads,
         # and it names what the tool takes; legacy tools are checked like the others.
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", return_value=b"pixels"
+            server, "screenshot_image", return_value=b"pixels"
         ) as capture, patch.object(server, "run_cli") as execute:
             reply = server.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
                 "name": "screenshot", "arguments": {"target_pid": 4321, "target_window_id": 0x1234, "width": 900}}})
@@ -95,7 +138,7 @@ class MCPTests(unittest.TestCase):
         self.assertTrue({"click", "type_text", "press_key", "get_cursor_position", "zoom", "scroll"} <= listed)
         token = server.state_token(self.window, b"pixels")
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", return_value=b"pixels"
+            server, "screenshot_image", return_value=b"pixels"
         ), patch.object(server, "run_cli") as execute:
             result = server.call_tool("key", {"target_pid": 4321, "target_window_id": 0x1234, "expected_state_token": token, "key": "Return"})
         self.assertFalse(result["isError"])
@@ -395,7 +438,7 @@ class MCPTests(unittest.TestCase):
 
     def test_restore_window_validates_target_token_then_returns_fresh_observation(self):
         token = server.state_token(self.window, b"pixels")
-        with patch.object(server, "list_windows", return_value=[self.window]) as windows, patch.object(server, "screenshot_png", return_value=b"pixels"), patch.object(server, "run_cli") as execute:
+        with patch.object(server, "list_windows", return_value=[self.window]) as windows, patch.object(server, "screenshot_image", return_value=b"pixels"), patch.object(server, "run_cli") as execute:
             execute.side_effect = ["", "0x1234"]
             result = json.loads(server.call_tool("restore_window", {
                 "target_pid":4321, "target_window_id":0x1234, "expected_state_token":token
@@ -408,7 +451,7 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(windows.call_count, 2)
 
     def test_restore_window_refuses_missing_or_stale_state_before_activation(self):
-        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_png", return_value=b"pixels"), patch.object(server, "run_cli") as execute:
+        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_image", return_value=b"pixels"), patch.object(server, "run_cli") as execute:
             with self.assertRaisesRegex(ValueError, "expected_state_token"):
                 server.call_tool("restore_window", {"target_pid":4321, "target_window_id":0x1234})
             with self.assertRaisesRegex(server.Unsupported, "stale"):
@@ -417,7 +460,7 @@ class MCPTests(unittest.TestCase):
 
     def test_restore_window_reports_failed_focus_instead_of_claiming_success(self):
         token = server.state_token(self.window, b"pixels")
-        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_png", return_value=b"pixels"), patch.object(
+        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_image", return_value=b"pixels"), patch.object(
             server, "run_cli", side_effect=["", "0x5678"]
         ) as execute:
             with self.assertRaisesRegex(server.Unsupported, "did not focus"):
@@ -426,12 +469,13 @@ class MCPTests(unittest.TestCase):
             self.assertEqual(execute.call_args_list[0].args, ("wmctrl", "-ia", "0x1234"))
             self.assertEqual(execute.call_args_list[1].args, ("xdotool", "getwindowfocus"))
 
-    def test_screenshot_returns_mcp_png_image_and_fresh_token(self):
-        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_png", return_value=b"fake-png"):
+    def test_screenshot_returns_mcp_jpeg_image_and_fresh_token(self):
+        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_image", return_value=TINY_JPEG):
             result = server.call_tool("screenshot", {"target_pid":4321, "target_window_id":0x1234})
-        self.assertEqual(result["content"][0], {"type":"image", "data":"ZmFrZS1wbmc=", "mimeType":"image/png"})
+        self.assertEqual(result["content"][0], {"type":"image", "data":base64.b64encode(TINY_JPEG).decode(), "mimeType":"image/jpeg"})
         metadata = json.loads(result["content"][1]["text"])
-        self.assertEqual(metadata["state_token"], server.state_token(self.window, b"fake-png"))
+        self.assertEqual(metadata["state_token"], server.state_token(self.window, TINY_JPEG))
+        self.assertEqual(metadata["image_size"], [5, 3])
         self.assertEqual(metadata["target_pid"], 4321)
         self.assertEqual(metadata["target_window_id"], 0x1234)
         self.assertEqual(metadata["geometry"], self.window["geometry"])
@@ -440,7 +484,7 @@ class MCPTests(unittest.TestCase):
     def test_screenshot_refuses_window_identity_change_during_capture(self):
         other = {**self.window, "window_id": 0x5678, "pid": 9999}
         with patch.object(server, "list_windows", side_effect=[[self.window], [other]]), patch.object(
-            server, "screenshot_png", return_value=b"captured"
+            server, "screenshot_image", return_value=b"captured"
         ):
             with self.assertRaisesRegex(server.Unsupported, "changed during screenshot"):
                 server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234})
@@ -448,7 +492,7 @@ class MCPTests(unittest.TestCase):
     def test_screenshot_token_is_reproducible_and_refuses_unknown_tokens(self):
         token = server.state_token(self.window, b"same-pixels")
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", return_value=b"same-pixels"
+            server, "screenshot_image", return_value=b"same-pixels"
         ):
             result = server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234,
                                                      "expected_state_token": token})
@@ -461,7 +505,7 @@ class MCPTests(unittest.TestCase):
         token = server.state_token(self.window, b"pixels")
         base = {"target_pid": 4321, "target_window_id": 0x1234, "expected_state_token": token}
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", return_value=b"pixels"
+            server, "screenshot_image", return_value=b"pixels"
         ), patch.object(server, "run_cli") as execute:
             server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234})
             proposal = server.call_tool("native_visual_propose", {**base, "action": "left_click",
@@ -479,7 +523,7 @@ class MCPTests(unittest.TestCase):
         screenshots = [f"pixels-{index}".encode() for index in range(32)]
         token = server.state_token(self.window, screenshots[0])
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", side_effect=[*screenshots, screenshots[0]]
+            server, "screenshot_image", side_effect=[*screenshots, screenshots[0]]
         ):
             for _ in screenshots:
                 server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234})
@@ -499,7 +543,7 @@ class MCPTests(unittest.TestCase):
     def test_native_visual_proposal_requires_screenshot_from_this_session(self):
         token = server.state_token(self.window, b"pixels")
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", return_value=b"pixels"
+            server, "screenshot_image", return_value=b"pixels"
         ):
             with self.assertRaisesRegex(server.Unsupported, "recent screenshot issued by this server session"):
                 server.call_tool("native_visual_propose", {"target_pid": 4321, "target_window_id": 0x1234,
@@ -508,7 +552,7 @@ class MCPTests(unittest.TestCase):
     def test_pending_proposal_capacity_does_not_evict_other_valid_proposals(self):
         token = server.state_token(self.window, b"pixels")
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", return_value=b"pixels"
+            server, "screenshot_image", return_value=b"pixels"
         ), patch.object(server, "run_cli"):
             server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234})
             base = {"target_pid": 4321, "target_window_id": 0x1234, "expected_state_token": token,
@@ -526,7 +570,7 @@ class MCPTests(unittest.TestCase):
         token = server.state_token(self.window, b"old-pixels")
         live = [self.window]
         with patch.object(server, "list_windows", side_effect=lambda: list(live)), patch.object(
-            server, "screenshot_png", side_effect=[b"old-pixels", b"new-pixels"]
+            server, "screenshot_image", side_effect=[b"old-pixels", b"new-pixels"]
         ), patch.object(server, "run_cli") as execute:
             server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234})
             live[0] = {**self.window, "geometry": [400, 20, 800, 600]}
@@ -538,7 +582,7 @@ class MCPTests(unittest.TestCase):
     def test_failed_native_visual_input_never_returns_success(self):
         token = server.state_token(self.window, b"pixels")
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", return_value=b"pixels"
+            server, "screenshot_image", return_value=b"pixels"
         ), patch.object(server, "run_cli", side_effect=server.Unsupported("xdotool input failed safely")) as execute:
             server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234})
             proposal = server.call_tool("native_visual_propose", {"target_pid": 4321, "target_window_id": 0x1234,
@@ -548,10 +592,33 @@ class MCPTests(unittest.TestCase):
                 server.call_tool("native_visual_execute", {"proposal_id": proposal_id})
             execute.assert_called_once()
 
-    def test_screenshot_requires_png_converter(self):
+    def test_image_size_reads_png_and_jpeg_dimensions(self):
+        # Screenshots are JPEG, so image_size must read SOF markers too, not only PNG IHDR.
+        self.assertEqual(server.image_size(png(800, 600)), [800, 600])
+        self.assertEqual(server.image_size(TINY_JPEG), [5, 3])
+        self.assertEqual(server.image_size(SOF2_8X5), [8, 5])
+        converter = shutil.which("convert") or shutil.which("magick")
+        if converter:
+            jpeg = subprocess.run([converter, "-size", "7x4", "xc:", "jpg:-"], check=True, capture_output=True).stdout
+            self.assertEqual(server.image_size(jpeg), [7, 4])
+
+    def test_mime_and_decision_data_url_match_the_chosen_format(self):
+        # MCP image content and decision payloads must declare the same format as the bytes.
+        for image, mime in ((png(5, 3), "image/png"), (TINY_JPEG, "image/jpeg")):
+            with self.subTest(mime=mime), patch.object(server, "list_windows", return_value=[self.window]), patch.object(
+                server, "screenshot_image", return_value=image
+            ):
+                result = server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234})
+            self.assertEqual(result["content"][0]["mimeType"], mime)
+            with patch.object(server, "screenshot_image", return_value=image) as capture:
+                url, skip = server.decision_image({"window_id": 0x1234})
+            capture.assert_called_once_with(0x1234, dimension=server.DECISION_IMAGE_DIMENSION)
+            self.assertEqual((url, skip), ("data:" + mime + ";base64," + base64.b64encode(image).decode(), None))
+
+    def test_screenshot_requires_image_converter(self):
         with patch.object(server, "run_cli_bytes", return_value=b"fake-xwd"), patch.object(server.shutil, "which", return_value=None):
-            with self.assertRaisesRegex(server.Unsupported, "PNG conversion requires ImageMagick"):
-                server.screenshot_png(0x1234)
+            with self.assertRaisesRegex(server.Unsupported, "conversion requires ImageMagick"):
+                server.screenshot_image(0x1234)
 
     def test_clicks_read_from_a_scaled_screenshot_land_on_the_same_place_in_the_window(self):
         # A 1920x1080 window is given to the caller as 1366x768 and it picks pixels in that image;
@@ -559,7 +626,7 @@ class MCPTests(unittest.TestCase):
         # also say what size the pixels are measured in.
         window = {**self.window, "geometry": [0, 0, 1920, 1080]}
         with patch.object(server, "list_windows", return_value=[window]), patch.object(
-            server, "screenshot_png", return_value=png(1366, 768)
+            server, "screenshot_image", return_value=png(1366, 768)
         ) as capture, patch.object(server, "run_cli", return_value="") as execute:
             shot = server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234})
             seen = json.loads(shot["content"][1]["text"])
@@ -584,7 +651,7 @@ class MCPTests(unittest.TestCase):
     def test_zoom_returns_a_native_crop_whose_pixels_map_into_the_region(self):
         # zoom was always unsupported, so small text could only be read from the scaled screenshot.
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", return_value=png(200, 100)
+            server, "screenshot_image", return_value=png(200, 100)
         ) as capture, patch.object(server, "run_cli") as execute:
             zoom = server.call_tool("zoom", {"target_pid": 4321, "target_window_id": 0x1234, "region": [400, 300, 200, 100]})
             seen = json.loads(zoom["content"][1]["text"])
@@ -605,37 +672,71 @@ class MCPTests(unittest.TestCase):
             for dimension, crop, options in ((None, None, ["-resize", "1366x1366>"]), (900, None, ["-resize", "900x900>"]),
                                              (0, None, []), (0, [5, 6, 20, 10], ["-crop", "20x10+5+6", "+repage"])):
                 with self.subTest(dimension=dimension, crop=crop):
-                    server.screenshot_png(0x1234, dimension, crop=crop)
-                    self.assertEqual(list(run.call_args.args), ["/usr/bin/convert", "xwd:-", *options, "png:-"])
+                    run.reset_mock()
+                    server.screenshot_image(0x1234, dimension, crop=crop)
+                    self.assertEqual([list(call.args) for call in run.call_args_list[1:]], [
+                        ["/usr/bin/convert", "xwd:-", *options, "png:-"],
+                        ["/usr/bin/convert", "xwd:-", *options, "-quality", "80", "jpg:-"],
+                    ])
+
+    def test_capture_picks_the_smaller_png_or_jpeg(self):
+        # Flat or text windows compress far smaller as PNG; photo-like ones as JPEG.
+        for png_bytes, jpeg_bytes, expected in ((png(20, 10, b"flat"), TINY_JPEG + b"photo" * 20, "png"),
+                                                (png(20, 10, b"noise" * 200), TINY_JPEG, "jpeg")):
+            def conversions(command, *args, png_bytes=png_bytes, jpeg_bytes=jpeg_bytes, **kwargs):
+                if command == "xwd":
+                    return b"raw-xwd"
+                return png_bytes if "png:-" in args else jpeg_bytes
+            with self.subTest(expected=expected), patch.object(
+                server.shutil, "which", return_value="/usr/bin/convert"
+            ), patch.object(server, "run_cli_bytes", side_effect=conversions) as run:
+                result = server.screenshot_image(0x1234, 0)
+            self.assertEqual(result, png_bytes if expected == "png" else jpeg_bytes)
+            self.assertEqual(len(run.call_args_list), 3, "one xwd read and both conversions")
+
+    def test_capture_falls_back_to_the_other_format_when_one_conversion_fails(self):
+        # One failing encoder must not lose a screenshot the other produced.
+        for failed, expected in (("png:-", TINY_JPEG), ("jpg:-", png(5, 3))):
+            def conversions(command, *args, failed=failed, expected=expected, **kwargs):
+                if command == "xwd":
+                    return b"raw-xwd"
+                if failed in args:
+                    raise server.Unsupported("conversion failed safely")
+                return expected
+            with self.subTest(failed=failed), patch.object(
+                server.shutil, "which", return_value="/usr/bin/convert"
+            ), patch.object(server, "run_cli_bytes", side_effect=conversions):
+                self.assertEqual(server.screenshot_image(0x1234, 0), expected)
 
     def test_one_deadline_bounds_the_capture_and_a_stall_then_fails_fast(self):
         # xwd and the conversion each had their own 8 s timeout, so an X server that stopped answering
         # cost 16 s on every call. One 12 s deadline covers the whole capture, and after a stall
         # captures fail at once for 30 s instead of waiting it out again.
-        clock, timeouts = [100.0], []
+        clock, timeouts, failing = [100.0], [], [True]
         def run(command, **kwargs):
             timeouts.append(kwargs["timeout"])
             clock[0] += 5
-            if len(timeouts) == 3:
+            if failing[0] and len(timeouts) >= 3:
                 raise server.subprocess.TimeoutExpired(command, kwargs["timeout"])
-            return server.subprocess.CompletedProcess(command, 0, stdout=b"png")
+            return server.subprocess.CompletedProcess(command, 0, stdout=b"xwd")
         with patch.object(server.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), patch.object(
             server.time, "monotonic", side_effect=lambda: clock[0]
         ), patch.object(server.subprocess, "run", side_effect=run):
-            server.screenshot_png(0x1234, 100)
-            self.assertEqual(timeouts, [12, 7.0], "the conversion gets what xwd left of the 12 s")
+            server.screenshot_image(0x1234, 100)
+            self.assertEqual(timeouts, [12, 7.0, 2.0], "each conversion gets what is left of the 12 s")
             with self.assertRaisesRegex(server.Unsupported, "screen_capture_timeout"):
-                server.screenshot_png(0x1234, 100)
+                server.screenshot_image(0x1234, 100)
             ran = len(timeouts)
             with self.assertRaisesRegex(server.Unsupported, "screen_capture_stalled"):
                 server.call_tool("get_desktop_state", {})
             self.assertEqual(len(timeouts), ran, "a stalled capture runs nothing")
             clock[0] += 31
-            self.assertEqual(server.screenshot_png(0x1234, 100), b"png")
+            failing[0] = False
+            self.assertEqual(server.screenshot_image(0x1234, 100), b"xwd")
 
     def test_valid_actions_dispatch_only_after_target_validation(self):
         token = server.state_token(self.window, b"pixels")
-        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_png", return_value=b"pixels"), patch.object(server, "run_cli") as execute:
+        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_image", return_value=b"pixels"), patch.object(server, "run_cli") as execute:
             for name, args in (("left_click", {"coordinate":[10, 20]}), ("type", {"text":"hello"}), ("key", {"key":"Return"}), ("scroll", {"coordinate":[10, 20], "delta_y":2})):
                 server.call_tool(name, {**args, "target_pid":4321, "target_window_id":0x1234, "expected_state_token":token})
             self.assertEqual(execute.call_count, 6)
@@ -655,7 +756,7 @@ class MCPTests(unittest.TestCase):
         live = [self.window]
         args = {"target_pid": 4321, "target_window_id": 0x1234, "expected_state_token": token, "coordinate": [10, 20]}
         with patch.object(server, "list_windows", side_effect=lambda: list(live)), patch.object(
-            server, "screenshot_png", return_value=b"new-pixels"
+            server, "screenshot_image", return_value=b"new-pixels"
         ) as capture, patch.object(server, "run_cli") as execute:
             server.call_tool("left_click", args)
             self.assertEqual(execute.call_args.args, ("xdotool", "click", "--window", "0x1234", "1"))
@@ -671,7 +772,7 @@ class MCPTests(unittest.TestCase):
         # The one capture before input proves the window still renders; without it no input is sent.
         token = server.state_token(self.window, b"pixels")
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", side_effect=server.Unsupported("capture failed")
+            server, "screenshot_image", side_effect=server.Unsupported("capture failed")
         ), patch.object(server, "run_cli") as execute:
             with self.assertRaisesRegex(server.Unsupported, "capture failed"):
                 server.call_tool("type", {"target_pid":4321, "target_window_id":0x1234,
@@ -688,7 +789,7 @@ class MCPTests(unittest.TestCase):
             execute.assert_not_called()
 
     def test_stale_or_missing_target_refuses_dispatch(self):
-        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_png", return_value=b"pixels"), patch.object(server, "run_cli") as execute:
+        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_image", return_value=b"pixels"), patch.object(server, "run_cli") as execute:
             with self.assertRaisesRegex(server.Unsupported, "stale"):
                 server.call_tool("type", {"target_pid":4321, "target_window_id":0x1234, "expected_state_token":"old", "text":"x"})
             with self.assertRaisesRegex(server.Unsupported, "missing or ambiguous"):
@@ -698,7 +799,7 @@ class MCPTests(unittest.TestCase):
     def test_refusals_say_what_to_do_next(self):
         # A bare "stale" or "missing" sent agents into repeating the same call.
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", return_value=b"pixels"
+            server, "screenshot_image", return_value=b"pixels"
         ), patch.object(server, "run_cli") as execute:
             base = {"target_pid": 4321, "target_window_id": 0x1234, "text": "x"}
             with self.assertRaisesRegex(server.Unsupported, "stale.*Take a new screenshot"):
@@ -714,7 +815,7 @@ class MCPTests(unittest.TestCase):
 
     def test_bad_coordinates_and_key_input_refuse_dispatch(self):
         token = server.state_token(self.window, b"pixels")
-        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_png", return_value=b"pixels"), patch.object(server, "run_cli") as execute:
+        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_image", return_value=b"pixels"), patch.object(server, "run_cli") as execute:
             base = {"target_pid":4321, "target_window_id":0x1234, "expected_state_token":token}
             for name, args in (("left_click", {"coordinate":[800, 1]}), ("left_click", {"coordinate":[1.5, 2]}), ("key", {"key":"bad key"}), ("type", {"text":""})):
                 with self.assertRaises(ValueError): server.call_tool(name, {**base, **args})
@@ -782,7 +883,7 @@ class MCPTests(unittest.TestCase):
             return "0x1234" if args[1] == "getwindowfocus" else ""
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
             server, "window_minimized", side_effect=lambda wid: hidden[0]
-        ), patch.object(server, "screenshot_png", return_value=b"pixels") as capture, patch.object(server, "run_cli", side_effect=x11) as execute:
+        ), patch.object(server, "screenshot_image", return_value=b"pixels") as capture, patch.object(server, "run_cli", side_effect=x11) as execute:
             for name, args in (("screenshot", {}), ("zoom", {"region": [0, 0, 10, 10]}),
                                ("type", {"expected_state_token": token, "text": "x"}),
                                ("left_click", {"expected_state_token": token, "coordinate": [1, 1]})):
@@ -846,7 +947,7 @@ class NativePortTests(unittest.TestCase):
                 self.assertFalse(catalog[name]["inputSchema"]["additionalProperties"])
                 self.assertIn("session", catalog[name]["inputSchema"]["properties"])
                 self.assertNotIn("Not implemented", catalog[name]["description"])
-        self.assertEqual(server.handle({"id": 1, "method": "initialize"})["result"]["serverInfo"]["version"], "1.5.0")
+        self.assertEqual(server.handle({"id": 1, "method": "initialize"})["result"]["serverInfo"]["version"], "1.6.0")
 
     def test_schema_validation_rejects_missing_unknown_and_wrong_types(self):
         for name in self.native.PROPERTIES:
@@ -891,7 +992,7 @@ class NativePortTests(unittest.TestCase):
         token = server.state_token(self.window, b"pixels")
         live = [self.window]
         with patch.object(server, "list_windows", side_effect=lambda: list(live)), patch.object(
-            server, "screenshot_png"
+            server, "screenshot_image"
         ) as capture, patch.object(server, "run_cli", return_value="") as run:
             self.assertTrue(self.value("click", {"window_id": 0x1234, "x": 1, "y": 2, "expected_state_token": token})["ok"])
             capture.assert_not_called()
@@ -907,7 +1008,7 @@ class NativePortTests(unittest.TestCase):
         big = {**self.window, "geometry": [0, 0, 1600, 1000]}
         live = [big]
         with patch.object(server, "list_windows", side_effect=lambda: list(live)), patch.object(
-            server, "screenshot_png", return_value=png(800, 500)
+            server, "screenshot_image", return_value=png(800, 500)
         ), patch.object(server, "run_cli", return_value="") as run:
             server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234})
             self.value("click", {"window_id": 0x1234, "x": 100, "y": 50})
@@ -1033,8 +1134,20 @@ class NativePortTests(unittest.TestCase):
         self.assertEqual(calls[-2][-1], "3")
         self.assertEqual(calls[-1], ("xdotool", "keyup", "--window", "0x1234", "shift"))
 
+    def test_recording_converts_jpeg_capture_to_png_evidence(self):
+        # Screenshots are JPEG, but recorded evidence files stay .png on disk.
+        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_image", return_value=TINY_JPEG), patch.object(
+            server.shutil, "which", return_value="/usr/bin/convert"
+        ), patch.object(server.cua_native, "human_guard"), patch.object(
+            server, "run_cli_bytes", return_value=b"png-bytes"
+        ) as convert, patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "run_cli", return_value=""):
+            self.value("start_recording", {"output_dir": directory})
+            self.value("click", {"window_id": 0x1234, "x": 1, "y": 2})
+            self.assertEqual((Path(directory) / "turn-00001" / "before.png").read_bytes(), b"png-bytes")
+            self.assertEqual(list(convert.call_args.args), ["/usr/bin/convert", "jpg:-", "png:-"])
+
     def test_recording_creates_evidence_before_and_after_each_mutation(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_png", side_effect=[b"before", b"after"]), patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "run_cli", return_value=""):
+        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_image", side_effect=[b"before", b"after"]), patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "run_cli", return_value=""):
             self.value("start_recording", {"output_dir": directory})
             self.value("click", {"window_id": 0x1234, "x": 1, "y": 2})
             turn = Path(directory) / "turn-00001"
@@ -1049,7 +1162,7 @@ class NativePortTests(unittest.TestCase):
     def test_recording_recursively_redacts_action_arguments(self):
         arguments = {"text": "private", "nested": [{key: "private" for key in
                      ("value", "secret_inputs", "prompt_text", "javascript")}], "safe": "keep"}
-        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_png", return_value=b"png"):
+        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_image", return_value=b"png"):
             self.value("start_recording", {"output_dir": directory})
             self.native.call(server, lambda name, args: server.text_result({"ok": True}), "browser_act", arguments)
             action = json.loads((Path(directory) / "turn-00001/action.json").read_text())
@@ -1060,7 +1173,7 @@ class NativePortTests(unittest.TestCase):
     def test_window_recording_never_falls_back_to_desktop(self):
         for arguments in ({}, {"window_id": 999}):
             with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as directory, patch.object(
-                self.native, "root_png"
+                self.native, "root_image"
             ) as root, patch.object(self.native, "target", side_effect=server.Unsupported("missing window")):
                 self.native.SESSION["capture_scope"] = "window"
                 self.value("start_recording", {"output_dir": directory})
@@ -1071,10 +1184,10 @@ class NativePortTests(unittest.TestCase):
                 self.assertFalse((turn / "after.png").exists())
                 root.assert_not_called()
                 self.value("stop_recording")
-        with patch.object(server, "screenshot_png", return_value=b"window") as screenshot, patch.object(
+        with patch.object(server, "screenshot_image", return_value=b"window") as screenshot, patch.object(
             self.native, "target", return_value=self.window
-        ), patch.object(self.native, "root_png") as root:
-            self.assertEqual(self.native.recording_png(server, {"window_id": self.window["window_id"]}), b"window")
+        ), patch.object(self.native, "root_image") as root:
+            self.assertEqual(self.native.recording_capture(server, {"window_id": self.window["window_id"]}), b"window")
             screenshot.assert_called_once_with(self.window["window_id"])
             root.assert_not_called()
 
@@ -1092,7 +1205,7 @@ class NativePortTests(unittest.TestCase):
             self.value("set_config", {"allow_without_activity_check": "true"})
 
     def test_recording_failed_action_has_failure_evidence(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_png", return_value=b"png"), patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "run_cli", side_effect=server.Unsupported("input failed")):
+        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_image", return_value=b"png"), patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "run_cli", side_effect=server.Unsupported("input failed")):
             self.value("start_recording", {"output_dir": directory})
             with self.assertRaisesRegex(server.Unsupported, "input failed"):
                 self.value("click", {"window_id": 0x1234, "x": 1, "y": 2})
@@ -1101,7 +1214,7 @@ class NativePortTests(unittest.TestCase):
             self.assertIn("input failed", evidence["error"])
 
     def test_recording_keeps_human_refusal_evidence_without_input(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_png", return_value=b"png"), patch.object(server, "run_cli") as run:
+        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_image", return_value=b"png"), patch.object(server, "run_cli") as run:
             self.value("start_recording", {"output_dir": directory})
             with patch.object(self.native, "human_guard", side_effect=server.Unsupported("human_activity")):
                 with self.assertRaisesRegex(server.Unsupported, "human_activity"):
@@ -1116,7 +1229,7 @@ class NativePortTests(unittest.TestCase):
             turn = Path(source) / "turn-00001"
             turn.mkdir()
             (turn / "action.json").write_text(json.dumps({"name": "click", "arguments": {"window_id": 0x1234, "x": 1, "y": 2}}))
-            with patch.object(self.native, "root_png", return_value=b"png"), patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "run_cli", return_value=""):
+            with patch.object(self.native, "root_image", return_value=b"png"), patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "run_cli", return_value=""):
                 self.value("start_recording", {"output_dir": destination})
                 self.assertTrue(self.value("replay_trajectory", {"dir": source, "delay_ms": 0})["ok"])
                 self.assertTrue((Path(destination) / "turn-00001/action.json").exists())
@@ -1210,7 +1323,7 @@ class NativePortTests(unittest.TestCase):
         legacy = {"target_pid": 4321, "target_window_id": 0x1234, "expected_state_token": token, "text": "hi"}
         with patch.object(server.shutil, "which", return_value="/usr/bin/tool"), patch.object(
             server, "list_windows", return_value=[self.window]
-        ), patch.object(server, "screenshot_png", return_value=b"pixels"), patch.object(server, "run_cli", side_effect=cli) as run:
+        ), patch.object(server, "screenshot_image", return_value=b"pixels"), patch.object(server, "run_cli", side_effect=cli) as run:
             for name, args, verb in (("click", {"window_id": 0x1234, "x": 1, "y": 2}, "click"), ("type", legacy, "type")):
                 with self.subTest(name=name):
                     user_moves()
@@ -1239,7 +1352,7 @@ class NativePortTests(unittest.TestCase):
                  {"tool": "type_text", "arguments": {"window_id": 0x1234, "text": "Ada"}}]
         observe = {"target_pid": 4321, "target_window_id": 0x1234}
         with patch.object(server, "list_windows", return_value=[self.window]), patch.object(
-            server, "screenshot_png", return_value=png(800, 600)
+            server, "screenshot_image", return_value=png(800, 600)
         ), patch.object(server, "run_cli", return_value="") as run:
             done = server.call_tool("run_steps", {"steps": steps, "observe": observe})
             self.assertFalse(done["isError"])
@@ -1264,7 +1377,7 @@ class NativePortTests(unittest.TestCase):
 
     def test_run_steps_records_each_step_as_its_own_turn(self):
         # A recording of run_steps must replay its steps, not one opaque call that replay refuses.
-        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_png", return_value=b"png"), patch.object(
+        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "root_image", return_value=b"png"), patch.object(
             server, "list_windows", return_value=[self.window]
         ), patch.object(server, "run_cli", return_value=""):
             self.value("start_recording", {"output_dir": directory})
@@ -1335,11 +1448,12 @@ class NativePortTests(unittest.TestCase):
             self.assertEqual(self.value("verify_state", {"window_id": 0x1234, "expect": {"window_exists": False}})["status"], "pass")
 
     def test_desktop_state_uses_root_xwd_and_configured_resize(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "CONFIG_PATH", Path(directory) / "config.json"), patch.object(server.shutil, "which", side_effect=lambda name: "/usr/bin/convert" if name == "convert" else None), patch.object(server, "run_cli_bytes", side_effect=[b"xwd", b"png"]) as run:
+        with tempfile.TemporaryDirectory() as directory, patch.object(self.native, "CONFIG_PATH", Path(directory) / "config.json"), patch.object(server.shutil, "which", side_effect=lambda name: "/usr/bin/convert" if name == "convert" else None), patch.object(server, "run_cli_bytes", side_effect=[b"xwd", TINY_JPEG, TINY_JPEG]) as run:
             result = server.call_tool("get_desktop_state", {})
-            self.assertEqual(result["content"][0]["type"], "image")
+            self.assertEqual((result["content"][0]["type"], result["content"][0]["mimeType"]), ("image", "image/jpeg"))
             self.assertEqual(run.call_args_list[0].args, ("xwd", "-silent", "-root"))
             self.assertIn("1366x1366>", run.call_args_list[1].args)
+            self.assertIn("1366x1366>", run.call_args_list[2].args)
 
     def test_clipboard_binary_requires_png_and_xclip(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(server.shutil, "which", side_effect=lambda name: "/usr/bin/xsel" if name == "xsel" else None):
@@ -1698,7 +1812,7 @@ class BrowserPortTests(unittest.TestCase):
                 server, "browser_bridge_available", return_value=available
             ):
                 self.assertEqual(server.browser_tools_hint(4321) is not None, expected)
-        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_png", return_value=b"png"), patch.object(
+        with patch.object(server, "list_windows", return_value=[self.window]), patch.object(server, "screenshot_image", return_value=b"png"), patch.object(
             server, "process_name", return_value="chrome"
         ), patch.object(server, "browser_bridge_available", return_value=True):
             content = server.call_tool("screenshot", {"target_pid": 4321, "target_window_id": 0x1234})["content"]
@@ -2042,7 +2156,7 @@ class AtspiTreeTests(unittest.TestCase):
         labels = {item["id"]: label for item, label in server.atspi_tree.actionable(self.form())}
         self.assertEqual(labels, {"ax_5": "Wi-Fi", "ax_6": "Save", "ax_7": "Delete draft"})
 
-    def decide(self, nodes, *, route=("key", "endpoint", "model", None), image=("data:image/png;base64,AAAA", None)):
+    def decide(self, nodes, *, route=("key", "endpoint", "model", None), image=("data:image/jpeg;base64,AAAA", None)):
         args = {"goal": "Save the form", "target_pid": 77, "target_window_id": 4194311}
         answer = {"answers": {"next": {"choice": "e1", "probabilities": {"e0": 0.0, "e1": 1.0, "WAIT": 0.0, "DONE": 0.0, "BLOCKED": 0.0},
                                        "confidence": 0.95},
@@ -2061,7 +2175,7 @@ class AtspiTreeTests(unittest.TestCase):
         self.assertEqual((result["operation"], result["label"], result["element_id"]), ("click_element", "Save", "ax_6"))
         self.assertEqual((result["expected_state_token"], result["image_attached"]), ("ax-token", True))
         image, text = evaluate.call_args.args[0]["state"]
-        self.assertEqual(image["image_url"]["url"], "data:image/png;base64,AAAA")
+        self.assertEqual(image["image_url"]["url"], "data:image/jpeg;base64,AAAA")
         # The risky control is withheld from the model unless the goal allowed its category.
         self.assertIn("Wi-Fi", text)
         self.assertNotIn("Delete draft", text)
@@ -2088,7 +2202,7 @@ class AtspiTreeTests(unittest.TestCase):
             ), patch.object(
                 server.cua_native, "jev_window_labels", return_value=[{"role": "button", "label": "Save"}]
             ), patch.object(server.atspi_tree, "snapshot", return_value=("ax-token", self.form())), patch.object(
-                server, "decision_image", return_value=("data:image/png;base64,AAAA", None)
+                server, "decision_image", return_value=("data:image/jpeg;base64,AAAA", None)
             ), patch.object(server, "jev_route", return_value=("key", "endpoint", "model", None)), patch.object(
                 server, "jev_evaluate", side_effect=evaluate_effect
             ) as evaluate:

@@ -4,7 +4,7 @@ Read this in: [English](README.md) · [Português](README.pt-BR.md)
 
 ### Qué funciona actualmente
 
-`linux-use` ofrece un servidor MCP mediante la entrada y salida estándar. En una sesión X11, `doctor` informa sobre el entorno y `list_windows` devuelve identificadores de ventana, PID y títulos. También admite capturas PNG y acciones de clic izquierdo, escritura, teclas y desplazamiento en una ventana identificada explícitamente y con un token de estado vigente. Wayland no es compatible.
+`linux-use` ofrece un servidor MCP mediante la entrada y salida estándar. En una sesión X11, `doctor` informa sobre el entorno y `list_windows` devuelve identificadores de ventana, PID y títulos. También admite capturas JPEG o PNG, la que sea más pequeña, y acciones de clic izquierdo, escritura, teclas y desplazamiento en una ventana identificada explícitamente y con un token de estado vigente. Wayland no es compatible.
 
 La herramienta `screenshot` devuelve la imagen al modelo visual del cliente MCP; `jev_decide` y `verify_state` hacen su propia captura para el modelo de decisión. El modelo puede registrar una propuesta nativa de un solo uso con `native_visual_propose`; `native_visual_execute` vuelve a validar la ventana y los píxeles antes de enviar la entrada. Las propuestas vencen en dos minutos, hay un máximo de 32 y cada una se consume una sola vez. El token vincula el estado de la captura, pero no demuestra quién tomó la decisión ni que exista autorización. Con Python `gi`/AT-SPI instalado, `get_ui_tree` lee el árbol de elementos de una ventana y `click_element`, `set_value` y `run_subtask` actúan sobre esos elementos sin mover el puntero. El modelo de decisión asesora sobre controles filtrados de la pestaña propia de Chrome y de ventanas nativas vía AT-SPI, y evalúa los criterios de `verify_state`; consulta "Modelo de decisión primero".
 
@@ -46,7 +46,7 @@ Con `OPENROUTER_API_KEY`, toda decisión va a `nace-ai/drex-max-v2` de Nace.AI e
 - Python 3
 - `wmctrl`
 - `xdotool` para acciones de entrada y comprobar la ventana activa
-- `xwd` e ImageMagick (`convert` o `magick`) para capturas PNG
+- `xwd` e ImageMagick (`convert` o `magick`) para capturas JPEG o PNG, la que sea más pequeña
 - Un cliente MCP: Distill, Codex, Claude Code o Grok Build
 
 Las sesiones Wayland no son compatibles. Si falta alguna utilidad necesaria, la operación correspondiente informa del error sin ejecutarse.

@@ -4,7 +4,7 @@ Read this in: [English](README.md) · [Español](README.es.md)
 
 ### O que funciona atualmente
 
-O `linux-use` oferece um servidor MCP por entrada e saída padrão. Em uma sessão X11, `doctor` informa o estado do ambiente e `list_windows` retorna IDs de janela, PID e títulos. Também são suportadas capturas PNG e ações de clique esquerdo, digitação, teclas e rolagem em uma janela identificada explicitamente e com token de estado atual. Wayland não é compatível.
+O `linux-use` oferece um servidor MCP por entrada e saída padrão. Em uma sessão X11, `doctor` informa o estado do ambiente e `list_windows` retorna IDs de janela, PID e títulos. Também são suportadas capturas JPEG ou PNG, a que for menor, e ações de clique esquerdo, digitação, teclas e rolagem em uma janela identificada explicitamente e com token de estado atual. Wayland não é compatível.
 
 As ações de entrada revalidam a identidade e o estado visual da janela antes do envio. As capturas exigem `xwd` e ImageMagick; as ações de entrada exigem `xdotool`. Com Python `gi`/AT-SPI instalado, `get_ui_tree` lê a árvore de elementos de uma janela e `click_element`, `set_value` e `run_subtask` agem sobre esses elementos sem mover o ponteiro. O modelo de decisão avalia controles filtrados da aba própria do Chrome e de janelas nativas via AT-SPI, além dos critérios de `verify_state`; veja "Modelo de decisão primeiro". A automação do navegador funciona pela extensão registrada separadamente.
 
@@ -46,7 +46,7 @@ O `run_subtask` recebe `goal`, `verification` (lista não vazia) e, opcionalment
 - Python 3
 - `wmctrl`
 - `xdotool` para ações de entrada e verificação da janela ativa
-- `xwd` e ImageMagick (`convert` ou `magick`) para capturas PNG
+- `xwd` e ImageMagick (`convert` ou `magick`) para capturas JPEG ou PNG, a que for menor
 - Um cliente MCP: Distill, Codex, Claude Code ou Grok Build
 
 Sessões Wayland não são compatíveis. Se uma ferramenta necessária estiver ausente, a operação correspondente informa o erro sem executá-la.

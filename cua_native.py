@@ -408,15 +408,22 @@ def esc_watch(pairs):
         return
 
 
+def start_esc_watcher(s):
+    """Start the XI2 raw-key watcher once in a daemon thread."""
+    if ESC["started"]:
+        return
+    with ESC["lock"]:
+        if ESC["started"]:
+            return
+        ESC["started"] = True
+    status = health(s)
+    if status["x11"] and status["esc_stop"] == "available":
+        threading.Thread(target=esc_watch, args=(ESC["pairs"],), daemon=True).start()
+
+
 def stop_requests(s):
-    """User Esc-pair stop count; the first call lazily starts the XI2 raw-key watcher once."""
-    if not ESC["started"]:
-        with ESC["lock"]:
-            if not ESC["started"]:
-                ESC["started"] = True
-                status = health(s)
-                if status["x11"] and status["esc_stop"] == "available":
-                    threading.Thread(target=esc_watch, args=(ESC["pairs"],), daemon=True).start()
+    """User Esc-pair stop count; the first caller lazily starts the watcher if startup did not."""
+    start_esc_watcher(s)
     return ESC["pairs"].stops
 
 
@@ -475,9 +482,9 @@ def get_config(s):
         raise s.Unsupported(f"Cannot read config safely: {exc}") from exc
 
 
-def root_png(s):
+def root_image(s):
     require_x11(s)
-    return s.capture_png(["-root"])
+    return s.capture_image(["-root"])
 
 
 def desktop_entries():
@@ -1106,8 +1113,8 @@ def dispatch(s, name, args):
                              "active": w["window_id"] == active} for w in windows],
                 "active_window_id": active, "stacking_order": "bottom_to_top", "backend": "X11 window summary"}
     if name == "get_desktop_state":
-        image = root_png(s)
-        return {"content": [{"type": "image", "data": s.base64.b64encode(image).decode("ascii"), "mimeType": "image/png"},
+        image = root_image(s)
+        return {"content": [{"type": "image", "data": s.base64.b64encode(image).decode("ascii"), "mimeType": s.image_mime(image)},
                             {"type": "text", "text": json.dumps({"scope": "desktop", "max_image_dimension": get_config(s)["max_image_dimension"]})}]}
     if name == "get_screen_size":
         require_x11(s)
@@ -1326,7 +1333,7 @@ def dispatch(s, name, args):
     raise ValueError(f"unknown tool: {name}")
 
 
-def recording_png(s, args):
+def recording_capture(s, args):
     if SESSION["capture_scope"] == "window":
         if not any(key in args for key in ("window_id", "pid", "target_window_id", "target_pid")):
             return None
@@ -1334,8 +1341,18 @@ def recording_png(s, args):
             window = target(s, {key: value for key, value in args.items() if key != "expected_state_token"})
         except s.Unsupported:
             return None
-        return s.screenshot_png(window["window_id"])
-    return root_png(s)
+        return s.screenshot_image(window["window_id"])
+    return root_image(s)
+
+
+def png_evidence(s, data):
+    """Recording files stay PNG on disk; jpeg captures are re-encoded here, PNG passes through."""
+    if not data.startswith(b"\xff\xd8"):
+        return data
+    converter = shutil.which("convert") or shutil.which("magick")
+    if not converter:
+        raise s.Unsupported("JPEG recording conversion requires ImageMagick 'convert' or 'magick'.")
+    return s.run_cli_bytes(converter, "jpg:-", "png:-", input_data=data)
 
 
 def redact_action(value):
@@ -1368,11 +1385,11 @@ def call(s, original, name, args):
                 action = {"name": proposal["action"], "arguments": proposal["arguments"]}
         (turn / "action.json").write_text(json.dumps(redact_action(action), sort_keys=True))
         try:
-            capture = recording_png(s, args)
+            capture = recording_capture(s, args)
             if capture is None:
                 evidence["skipped"] = "window_scope_without_target"
             else:
-                (turn / "before.png").write_bytes(capture)
+                (turn / "before.png").write_bytes(png_evidence(s, capture))
         except Exception as exc:
             evidence["error"] = str(exc)
             (turn / "evidence.json").write_text(json.dumps(evidence, sort_keys=True))
@@ -1398,11 +1415,11 @@ def call(s, original, name, args):
         DISPATCH_DEPTH -= depth_increment
         if turn is not None:
             try:
-                capture = recording_png(s, args)
+                capture = recording_capture(s, args)
                 if capture is None:
                     evidence["skipped"] = "window_scope_without_target"
                 else:
-                    (turn / "after.png").write_bytes(capture)
+                    (turn / "after.png").write_bytes(png_evidence(s, capture))
             except Exception as exc:
                 evidence["after_capture_error"] = str(exc)
                 evidence["ok"] = False

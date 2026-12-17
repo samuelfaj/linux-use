@@ -47,7 +47,7 @@ Native `jev_decide` and `verify_state` send the model filtered AT-SPI labels, ro
 - Linux with an X11 desktop session (`echo "$XDG_SESSION_TYPE"` should print `x11`)
 - Python 3
 - `wmctrl`
-- `xdotool` for input and active-window verification, `xwd` for screenshots, and ImageMagick `convert` or `magick` to encode PNG screenshots
+- `xdotool` for input and active-window verification, `xwd` for screenshots, and ImageMagick `convert` or `magick` to encode JPEG or PNG screenshots, whichever is smaller
 - An MCP client: Distill, Codex, Claude Code, or Grok Build
 
 Wayland sessions are unsupported. Screenshot requires `xwd`; input actions require `xdotool`. If either utility is unavailable, that operation fails with a precise error.
